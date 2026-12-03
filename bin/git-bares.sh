@@ -3,16 +3,9 @@
 # @author Muhammad Amin Boubaker (https://github.com/codeiter)
 # @license MIT
 
-# TODO add subcommand : exec -s|--shell='bash -eo pipefail' [shell files]...
-#                       add git dir and work dir to git command that is without explicit git dir and work dir
-# TODO add subcommand : shell <shell cmd> <shel args>
-
 set -euo pipefail
-read -p " kkkk "
-read -p " kkkk "
-read -p " 3 kkkk "
 
-readonly VERSION="1.1.1"
+readonly VERSION="4.1.1"
 readonly SCRIPT_NAME="${BASH_SOURCE##*/}"
 
 # Default BARE_DIR
@@ -63,23 +56,19 @@ help() {
     echo
     echo "  <name> init"
     echo "    Initialize a new bare repository in the specified directory."
-    echo "    Usage: ${SCRIPT_NAME/-/ } <name> init"
+    echo "    Usage: ${SCRIPT_NAME/-/ } <name> init [git init options]"
     echo
     echo "  <name> clone"
     echo "    Clone an existing Git repository as a bare repository."
-    echo "    Usage: ${SCRIPT_NAME/-/ } <name> clone [git clone options] <URL>"
+    echo "    Usage: ${SCRIPT_NAME/-/ } <name> clone <URL> [git clone options]"
     echo
     echo "  <name> mirror"
     echo "    Clone a repository as a bare mirror, which includes all refs and tags."
-    echo "    Usage: ${SCRIPT_NAME/-/ } <name> mirror [git clone options] <URL>"
+    echo "    Usage: ${SCRIPT_NAME/-/ } <name> mirror <URL> [git clone options]"
     echo
     echo "  <name> extract"
     echo "    Clone a bare repository to a specified local directory and set up remotes."
-    echo "    Usage: ${SCRIPT_NAME/-/ } <name> extract [git clone options] <path>"
-    echo
-    echo "  <name> replicate"
-    echo "    Clone a bare repository to another location and set up remotes as a mirror."
-    echo "    Usage: ${SCRIPT_NAME/-/ } <name> replicate [git clone options] <path>"
+    echo "    Usage: ${SCRIPT_NAME/-/ } <name> extract <path> [git clone options]"
     echo
     echo "  <name> untracked"
     echo "    Toggle showing untracked files in git status (on/off)."
@@ -105,6 +94,18 @@ help() {
     echo "    Rename the specified bare repository to a new name."
     echo "    Usage: ${SCRIPT_NAME/-/ } <name> rename <new_name>"
     echo
+    echo "  <name> repl"
+    echo "    Run git commands in REPL mode with GIT_DIR and GIT_WORK_TREE."
+    echo "    Usage: ${SCRIPT_NAME/-/ } <name> repl"
+    echo
+    echo "  <name> shell"
+    echo "    Run shell with GIT_DIR and GIT_WORK_TREE."
+    echo "    Usage: ${SCRIPT_NAME/-/ } <name> shell [shell command] [shell options]"
+    echo
+    echo "  <name> [git subcommand]"
+    echo "    Execute any Git command on the specified bare repository."
+    echo "    Usage: ${SCRIPT_NAME/-/ } <name> [git subcommand] [git options]"
+    echo
     echo "  list"
     echo "    List all bare repositories available in the BARE_DIR directory."
     echo "    Usage: ${SCRIPT_NAME/-/ } list"
@@ -112,23 +113,6 @@ help() {
     echo "  search"
     echo "    Search for bare repositories that match the specified query in their name or path."
     echo "    Usage: ${SCRIPT_NAME/-/ } search <query>"
-    echo
-    echo "  <name> addask"
-    echo "    Interactively add files to the repository with options to commit them."
-    echo "    Usage: ${SCRIPT_NAME/-/ } <name> addask [--yes] [--recursive] [--add] [--commit] [DIR]"
-    echo "    Options:"
-    echo "      --yes, -y"
-    echo "        Automatically answer 'yes' to prompts."
-    echo "      --recursive, -r"
-    echo "        Recursively add files in subdirectories."
-    echo "      --add, -a"
-    echo "        Add files to the staging area."
-    echo "      --commit, -c"
-    echo "        Commit added files immediately."
-    echo
-    echo "  <name> [git subcommand]"
-    echo "    Execute any Git command on the specified bare repository."
-    echo "    Usage: ${SCRIPT_NAME/-/ } <name> [git subcommand] [git options]"
     echo
     echo "Environments:"
     echo
@@ -221,6 +205,28 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# Save work tree directory into bare repository
+save_work_tree() {
+    # Exit early unless saving is enabled, the work tree is set, and the bare repo exists
+    [ -n "${SAVE_GIT_WORK_TREE:-}" ] || return 0
+    [ -z "${GIT_WORK_TREE_IS_UNSET:-}" ] || return 0
+    [ -d "${GIT_DIR}" ] || return 0
+
+    # Store $HOME with regex metacharacters backslash-escaped, for use in sed patterns
+    local home="$(sed -sure 's~([\~\\(){}[\]|&?+*^$.])~\\\1~g' <<< "${HOME}")"
+    # Rewrite GIT_WORK_TREE so a leading copy of $HOME (saved in $home) becomes the text "${HOME}", keeping any trailing slash
+    local wt="$(sed -sure 's~^'"${home}"'(/|$)~${HOME}\1~' <<< "${GIT_WORK_TREE:-}")"
+    echo "GIT_WORK_TREE=\"${wt}\"" > "${WORKTREE_FILE}"
+}
+
+# Function to source the worktree environment file
+source_work_tree() {
+    # Check if the worktree.env file exists and source it
+    if [ -f "${WORKTREE_FILE}" ]; then
+        source "${WORKTREE_FILE}"
+    fi
+}
+
 mkdir -p "${BARE_DIR}"
 
 if [ -z "${GIT_WORK_TREE:-}" ] ; then
@@ -228,38 +234,35 @@ if [ -z "${GIT_WORK_TREE:-}" ] ; then
   GIT_WORK_TREE_IS_UNSET="true"
 fi
 
-# Save work tree directory into bare repository
-save_work_tree() {
-    local REPO_NAME="${1:-}"
-    local GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-    local WORKTREE_FILE="${GIT_DIR}/worktree.env"
-    local home="$(sed -sure 's~([\~\\(){}[\]|&?+*^$.])~\\\1~g' <<< "${HOME}")"
-    local wt="$(sed -sure 's~^'"${home}"'(/|$)~${HOME}\1~' <<< "${GIT_WORK_TREE:-}")"
-    if [ -n "${SAVE_GIT_WORK_TREE:-}" ] && [ -z "${GIT_WORK_TREE_IS_UNSET:-}" ] && [ -d "${GIT_DIR}" ] ; then
-        echo "GIT_WORK_TREE=\"${wt}\"" > "${WORKTREE_FILE}"
-    fi
-}
-
-# Function to source the worktree environment file
-source_work_tree() {
-    local REPO_NAME="${1:-}"
-    local GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-    local WORKTREE_FILE="${GIT_DIR}/worktree.env"
-    # Check if the worktree.env file exists and source it
-    if [ -f "${WORKTREE_FILE}" ]; then
-        source "${WORKTREE_FILE}"
-    fi
-}
+REPO_NAME=""
 
 if ! [[ "${1:-}" =~ ^(list|search)$ ]] ; then
     REPO_NAME="${1:-}"
-    shift
+    REPO_NAME="${REPO_NAME%.git}"
+    [ $# -gt 0 ] && shift
+fi
+
+# Repo name can "search" or "list"
+REPO_NAME="${REPO_NAME#\\}"
+
+if [ -z "${REPO_NAME}" ] && ! [[ "${1:-}" =~ ^(list|search)$ ]] ; then
+    >&2 echo "Repository name must not be empty."
+    exit 1
+fi
+if [[ "${REPO_NAME}" == */* ]] ; then
+    >&2 echo "Invalid repository name: ${REPO_NAME}"
+    exit 1
 fi
 
 # Get the command
 COMMAND="${1:-}"
-shift
+[ $# -gt 0 ] && shift
 
+export GIT_DIR="${BARE_DIR}/${REPO_NAME}.git"
+export WORKTREE_FILE="${GIT_DIR}/worktree.env"
+export GIT_WORK_TREE
+
+# Only set the global default branch name to "main" if none is configured yet
 if ! git config --global --get init.defaultBranch > /dev/null 2>&1 ; then
     git config --global init.defaultBranch main
 fi
@@ -267,19 +270,17 @@ fi
 case "${COMMAND}" in
 
     init)
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-
         # Create the directory if it doesn't exist
         mkdir -vp "${GIT_DIR}"
 
-        # Initialize the bare repository
-        git --git-dir="${GIT_DIR}" init --bare
+        # Initialize the bare repository without any work tree in the environment
+        env -u GIT_WORK_TREE git init --bare "${@}"
 
         # Disable showing untracked files in git status
-        git --git-dir="${GIT_DIR}" config --local status.showUntrackedFiles no
+        git config --local status.showUntrackedFiles no
 
         # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
+        save_work_tree
 
         echo "Initialized bare repository at '${GIT_DIR}' with name '${REPO_NAME}'"
 
@@ -291,28 +292,8 @@ case "${COMMAND}" in
             exit 1
         fi
 
-        command_args=()
-        while [ $# -gt 1 ]; do
-          case "${1:-}" in
-            --*=*)
-                command_args+=("${1:-}") ; shift ;;
-            -*)
-                command_args+=("${1:-}")
-                if [[ -d "${2:-}" ]] || [[ "${2:-}" =~ ^([a-zA-Z]+://|git@) ]] ; then
-                    shift
-                    break
-                elif [[ "${2:-}" != -* ]] ; then
-                    command_args+=("${2:-}")
-                    shift 2
-                else
-                    shift
-                fi
-                ;;
-          esac
-        done
-
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
         REPO_URL="${1:-}"
+        shift
 
         # Check if the repository already exists
         if [[ -d "${GIT_DIR}" ]] ; then
@@ -320,14 +301,14 @@ case "${COMMAND}" in
             exit 1
         fi
 
-        # Clone the repository as a bare repository
-        git clone "${command_args[@]}" --bare "${REPO_URL}" "${GIT_DIR}"
+        # Clone the repository as a bare repository without any work tree in the environment
+        env -u GIT_WORK_TREE git clone "${@}" --bare "${REPO_URL}" "${GIT_DIR}"
 
         # Disable showing untracked files in git status
-        git --git-dir="${GIT_DIR}" config --local status.showUntrackedFiles no
+        git config --local status.showUntrackedFiles no
 
         # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
+        save_work_tree
 
         echo "Cloned repository from '${REPO_URL}' to bare repository at '${GIT_DIR}' with name '${REPO_NAME}'"
 
@@ -339,28 +320,8 @@ case "${COMMAND}" in
             exit 1
         fi
 
-        command_args=()
-        while [ $# -gt 1 ]; do
-          case "${1:-}" in
-            --*=*)
-                command_args+=("${1:-}") ; shift ;;
-            -*)
-                command_args+=("${1:-}")
-                if [[ -d "${2:-}" ]] || [[ "${2:-}" =~ ^([a-zA-Z]+://|git@) ]] ; then
-                    shift
-                    break
-                elif [[ "${2:-}" != -* ]] ; then
-                    command_args+=("${2:-}")
-                    shift 2
-                else
-                    shift
-                fi
-                ;;
-          esac
-        done
-
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
         REPO_URL="${1:-}"
+        shift
 
         # Check if the repository already exists
         if [[ -d "${GIT_DIR}" ]] ; then
@@ -368,14 +329,14 @@ case "${COMMAND}" in
             exit 1
         fi
 
-        # Mirror the repository to a bare repository
-        git clone "${command_args[@]}" --mirror "${REPO_URL}" "${GIT_DIR}"
+        # Mirror the repository to a bare repository without any work tree in the environment
+        env -u GIT_WORK_TREE git clone "${@}" --mirror "${REPO_URL}" "${GIT_DIR}"
 
         # Disable showing untracked files in git status
-        git --git-dir="${GIT_DIR}" config --local status.showUntrackedFiles no
+        git config --local status.showUntrackedFiles no
 
         # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
+        save_work_tree
 
         echo "Mirrored repository from '${REPO_URL}' to bare repository at '${GIT_DIR}' with name '${REPO_NAME}'"
 
@@ -387,28 +348,8 @@ case "${COMMAND}" in
             exit 1
         fi
 
-        command_args=()
-        while [ $# -gt 1 ]; do
-          case "${1:-}" in
-            --*=*)
-                command_args+=("${1:-}") ; shift ;;
-            -*)
-                command_args+=("${1:-}")
-                if [[ -d "${2:-}" ]] || [[ "${2:-}" =~ ^([a-zA-Z]+://|git@) ]] ; then
-                    shift
-                    break
-                elif [[ "${2:-}" != -* ]] ; then
-                    command_args+=("${2:-}")
-                    shift 2
-                else
-                    shift
-                fi
-                ;;
-          esac
-        done
-
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
         CLONE_DIR="${1:-}"
+        shift
 
         # Check if the repository exists
         if ! [[ -d "${GIT_DIR}" ]] ; then
@@ -416,114 +357,53 @@ case "${COMMAND}" in
             exit 1
         fi
 
+        # Load the saved work tree, then persist it before running Git
+        source_work_tree
+        save_work_tree
+
         # Clone the repository
 
-        # Step 1: Clone the bare repository to a non-bare repository (working directory)
-        git clone "${command_args[@]}" "${GIT_DIR}" "${CLONE_DIR}"
-        # Step 2: Retrieve remotes from the bare repository
-        bare_remotes=$(git --git-dir="${GIT_DIR}" remote)
-        # Step 3: Loop through each remote in the bare repository
+        # Clone the bare repository to a non-bare repository (working directory) without any work tree in the environment
+        env -u GIT_WORK_TREE git clone "${@}" "${GIT_DIR}" "${CLONE_DIR}"
+        # Retrieve remotes from the bare repository
+        bare_remotes=$(git remote) # expected one or multiple remote names
+        # Retrieve remote name from clone dir
+        clone_dir_remote=$(git --work-tree="${CLONE_DIR}" --git-dir="${CLONE_DIR}/.git" remote) # expected "origin" or one custom remote name
+        # Loop through each remote in the bare repository
         for remote in ${bare_remotes}; do
-            # Step 3.1: Get the URL of the remote in the bare repository
-            remote_url=$(git --git-dir="${GIT_DIR}" remote get-url "${remote}")
-            # Step 3.2: If the remote is 'origin', set it to point to the local bare repo path in the clone
-            if [ "${remote}" == "origin" ]; then
-                git --work-tree="${CLONE_DIR}" --git-dir="${CLONE_DIR}/.git" remote set-url origin "${GIT_DIR}"  # Set local path for origin
-                # Also add originURL remote (which points to the URL from the bare repository's origin remote)
-                git --work-tree="${CLONE_DIR}" --git-dir="${CLONE_DIR}/.git" remote add originURL "${remote_url}"
+            # Get the URL of the remote in the bare repository
+            remote_url=$(git remote get-url "${remote}")
+            if [ "${remote}" == "${clone_dir_remote}" ]; then
+                git --work-tree="${CLONE_DIR}" --git-dir="${CLONE_DIR}/.git" remote add "${remote}0" "${remote_url}"
             else
-                # Step 3.3: For all other remotes, add them to the cloned repository
+                # For all other remotes, add them to the cloned repository
                 git --work-tree="${CLONE_DIR}" --git-dir="${CLONE_DIR}/.git" remote add "${remote}" "${remote_url}"
             fi
         done
 
-        # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
+        # Fetch all clone dir remotes
+        git --work-tree="${CLONE_DIR}" --git-dir="${CLONE_DIR}/.git" fetch --all
 
-        ;;
-
-    replicate)
-        if [ $# -lt 1 ]; then
-            usage
-            exit 1
-        fi
-
-        command_args=()
-        while [ $# -gt 1 ]; do
-          case "${1:-}" in
-            --*=*)
-                command_args+=("${1:-}") ; shift ;;
-            -*)
-                command_args+=("${1:-}")
-                if [[ -d "${2:-}" ]] || [[ "${2:-}" =~ ^([a-zA-Z]+://|git@) ]] ; then
-                    shift
-                    break
-                elif [[ "${2:-}" != -* ]] ; then
-                    command_args+=("${2:-}")
-                    shift 2
-                else
-                    shift
-                fi
-                ;;
-          esac
-        done
-
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-        MIRROR_DIR="${1:-}"
-
-        # Check if the repository exists
-        if ! [[ -d "${GIT_DIR}" ]] ; then
-            >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
-            exit 1
-        fi
-
-        # Mirror the repository to another location
-
-        # Step 1: Clone the bare repository to a non-bare repository (working directory)
-        git clone "${command_args[@]}" "${GIT_DIR}" "${MIRROR_DIR}"
-        # Step 2: Retrieve remotes from the bare repository
-        bare_remotes=$(git --git-dir="${GIT_DIR}" remote)
-        # Step 3: Loop through each remote in the bare repository
-        for remote in ${bare_remotes}; do
-            # Step 3.1: Get the URL of the remote in the bare repository
-            remote_url=$(git --git-dir="${GIT_DIR}" remote get-url "${remote}")
-            # Step 3.2: If the remote is 'origin', set it to point to the local bare repo path in the clone
-            if [ "${remote}" == "origin" ]; then
-                git --work-tree="${MIRROR_DIR}" --git-dir="${MIRROR_DIR}/.git" remote set-url origin "${GIT_DIR}"  # Set local path for origin
-                # Also add originURL remote (which points to the URL from the bare repository's origin remote)
-                git --work-tree="${MIRROR_DIR}" --git-dir="${MIRROR_DIR}/.git" remote add originURL "${remote_url}"
-            else
-                # Step 3.3: For all other remotes, add them to the cloned repository
-                git --work-tree="${MIRROR_DIR}" --git-dir="${MIRROR_DIR}/.git" remote add "${remote}" "${remote_url}"
-            fi
-        done
-        # Step 4: Add the refspec to fetch all refs (like a mirror clone)
-        git --work-tree="${MIRROR_DIR}" --git-dir="${MIRROR_DIR}/.git" config --local --add remote.origin.fetch "+refs/*:refs/*"
-        # Step 5: Fetch all branches and tags from all remotes
-        git --work-tree="${MIRROR_DIR}" --git-dir="${MIRROR_DIR}/.git" fetch --all --tags
-
-        # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
+        echo "Extracted repository from bare repository '${REPO_NAME}' at '${GIT_DIR}' to repository '${CLONE_DIR}'"
 
         ;;
 
     untracked|toggle-untracked)
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-
         # Check if the repository exists
         if ! [[ -d "${GIT_DIR}" ]] ; then
             >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
             exit 1
         fi
 
-        # Source the worktree environment file
-        source_work_tree "${REPO_NAME}"
+        # Load the saved work tree, then persist it before running Git
+        source_work_tree
+        save_work_tree
 
         # Get optional new setting
         NEW_SETTING="${1:-}"
 
         # Get current setting
-        CURRENT_SETTING=$(git --git-dir="${GIT_DIR}" config --local status.showUntrackedFiles)
+        CURRENT_SETTING=$(git config --local status.showUntrackedFiles)
 
         # Toggle untracked files
         if [[ -z "${NEW_SETTING}" ]] ; then
@@ -551,95 +431,114 @@ case "${COMMAND}" in
             NEW_SETTING="no"
         fi
 
-        git --git-dir="${GIT_DIR}" config --local status.showUntrackedFiles "${NEW_SETTING}"
+        git config --local status.showUntrackedFiles "${NEW_SETTING}"
         echo "Untracked files are now set to '${NEW_SETTING}' for repository '${REPO_NAME}'."
-
-        # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
 
         ;;
 
     worktreenv|worktree.env)
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-
         # Check if the repository exists
         if ! [[ -d "${GIT_DIR}" ]] ; then
             >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
             exit 1
         fi
 
-        # Display the worktree.env file of the bare repository
-        if [[ -f "${GIT_DIR}/worktree.env" ]] ; then
+        # Persist work tree
+        save_work_tree
+
+        # Display the worktree env file of the bare repository
+        if [[ -f "${WORKTREE_FILE}" ]] ; then
             if command -v bat &> /dev/null; then
-              command bat "${GIT_DIR}/worktree.env"
+              command bat "${WORKTREE_FILE}"
             elif command -v batcat &> /dev/null; then
-              command batcat "${GIT_DIR}/worktree.env"
+              command batcat "${WORKTREE_FILE}"
             else
-              command cat "${GIT_DIR}/worktree.env"
+              command cat "${WORKTREE_FILE}"
             fi
         else
-            >&2 echo "Error: worktree.env file not found: ${GIT_DIR}/worktree.env"
+            >&2 echo "Error: worktree environment file not found: ${WORKTREE_FILE}"
             exit 1
         fi
-
-        # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
 
         ;;
 
     stats)
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-
         # Check if the repository exists
         if ! [[ -d "${GIT_DIR}" ]] ; then
             >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
             exit 1
         fi
 
-        # Source the worktree environment file
-        source_work_tree "${REPO_NAME}"
+        # Load the saved work tree, then persist it before running Git
+        source_work_tree
+        save_work_tree
 
-        # Display statistics about the repository
         echo "Repository: ${REPO_NAME}"
         echo "Path: ${GIT_DIR}"
-        echo "Commits: $(git --git-dir="${GIT_DIR}" rev-list --count HEAD)"
-        echo "Branches: $(git --git-dir="${GIT_DIR}" branch | wc -l)"
-        echo "Tags: $(git --git-dir="${GIT_DIR}" tag | wc -l)"
 
-        # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
+        # Commit-based statistics need at least one commit to exist
+        if ! git rev-parse --verify -q --all >/dev/null 2>&1 ; then
+            echo "No commits yet. Add and commit files to see statistics."
+            echo "Object store:"
+            git --no-pager count-objects -vH
+            exit 0
+        fi
+
+        echo "Commits: $(git rev-list --count HEAD 2>/dev/null || echo 0)"
+        echo "All commits: $(git rev-list --count --all)"
+        echo "Branches: $(git for-each-ref --format='%(refname)' refs/heads | wc -l)"
+        echo "Tags: $(git for-each-ref --format='%(refname)' refs/tags | wc -l)"
+        echo "Object store:"
+        git --no-pager count-objects -vH
+
+        echo "Number of commits per author:"
+        git --no-pager shortlog -sn HEAD | sed -sure "s~^~    ~"
+        echo "Number of commits per author (all branches):"
+        git --no-pager shortlog -sn --all | sed -sure "s~^~    ~"
 
         ;;
 
     ls)
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-
         # Check if the repository exists
         if ! [[ -d "${GIT_DIR}" ]] ; then
             >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
             exit 1
         fi
+
+        # Save work tree directory into bare repository
+        save_work_tree
 
         # Display the repository
         command ls --group-directories-first --color=auto -FA "${GIT_DIR}"
 
-        # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
-
         ;;
 
     delete)
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-
+        if [[ -z "${REPO_NAME}" ]] ; then
+            >&2 echo "Repository name is required."
+            exit 1
+        fi
         # Check if the repository exists
         if ! [[ -d "${GIT_DIR}" ]] ; then
             >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
             exit 1
         fi
 
+        # Ask for confirmation before deleting
+        >&2 printf "Delete git bare repository '%s'? [y/N] " "${GIT_DIR}"
+        read -r answer
+        case "${answer}" in
+            y|Y|yes|YES)
+                ;;
+            *)
+                >&2 echo "Aborted. Nothing was deleted."
+                exit 0
+                ;;
+        esac
+
         # Delete the repository
-        rm -r "${GIT_DIR}" \
-        && >&2 echo "git bare repository removed: '${GIT_DIR}'"
+        rm -rf "${GIT_DIR}" \
+        && >&2 echo "Git bare repository removed: '${GIT_DIR}'"
 
         ;;
 
@@ -649,28 +548,43 @@ case "${COMMAND}" in
             exit 1
         fi
         NEW_NAME="${1:-}"
-        OLD_REPO_DIR="${BARE_DIR}/${REPO_NAME}"
-        NEW_REPO_DIR="${BARE_DIR}/${NEW_NAME}"
+        OLD_REPO_DIR="${GIT_DIR}"
+        NEW_REPO_DIR="${BARE_DIR}/${NEW_NAME}.git"
 
+        # Validate the new name
+        if [ -z "${NEW_NAME}" ] || [[ "${NEW_NAME}" == */* ]] ; then
+            >&2 echo "Invalid repository name: '${NEW_NAME}'."
+            exit 1
+        fi
         # Check if the repository exists
         if [ ! -d "${OLD_REPO_DIR}" ]; then
-            >&2 echo "Repository '${OLD_NAME}' does not exist in '${BARE_DIR}'."
+            >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
+            exit 1
+        fi
+        if [ -d "${NEW_REPO_DIR}" ]; then
+            >&2 echo "Repository '${NEW_NAME}' already exist in '${BARE_DIR}'."
             exit 1
         fi
 
         # Rename the repository
-        mv -v "${OLD_REPO_DIR}" "${NEW_REPO_DIR}"
+        if ! mv -v "${OLD_REPO_DIR}" "${NEW_REPO_DIR}"; then
+            >&2 echo "Failed to rename repository from '${REPO_NAME}' to '${NEW_NAME}'."
+            exit 1
+        fi
+
+        echo "Renamed repository from '${REPO_NAME}' to '${NEW_NAME}'."
 
         # Save work tree directory into bare repository
-        save_work_tree "${NEW_NAME}"
+        save_work_tree
 
         ;;
 
     list)
-        echo "Bare repositories:"
         for repo in "${BARE_DIR}"/*; do
             if [ -d "${repo}" ]; then
-                echo "$(basename "${repo}") ${repo}"
+                name="$(basename "${repo}")"
+                name="${name%.git}"
+                printf "%s %s\n" "${name} ${repo}"
             fi
         done
 
@@ -683,195 +597,22 @@ case "${COMMAND}" in
         fi
         QUERY="${1:-}"
 
-        # Search for repositories by name or path
+        if [ -z "${QUERY}" ]; then
+            >&2 echo "Search term must not be empty."
+            exit 1
+        fi
+
+        # Search for repositories whose name contains the query (literal match)
+        shopt -s nocasematch
         for repo in "${BARE_DIR}"/*; do
-            if [ -d "${repo}" ]; then
-                if [[ "$(basename "${repo}")" =~ ${QUERY} ]] || [[ "${repo}" =~ ${QUERY} ]] ; then
-                    echo "$(basename "${repo}") ${repo}"
-                fi
+            [ -d "${repo}" ] || continue
+            name="$(basename "${repo}")"
+            name="${name%.git}"
+            if [[ "${name}" == *"${QUERY}"* ]]; then
+                printf '%s %s\n' "${name}" "${repo}"
             fi
         done
-
-        ;;
-
-    aask)
-        if tty -s ; then
-            >&2 echo "Error: Not an interactive shell session, $(tty || true)"
-            #exit 1
-        fi
-
-        while [ $# -gt 0 ]; do
-          case "${1:-}" in
-            --recursive|-r)
-                RECURSIVE="--recursive" ; shift ;;
-            --yes|-y)
-                YES="--yes" ; shift ;;
-            --add|-a)
-                ADD="--add" ; shift ;;
-            --commit|-c)
-                ADD="--add" ; COMMIT="--commit" ; shift ;;
-            -[yrac]*)
-                for ((i=1; i<${#1}; i++)); do
-                  case "${1:$i:1}" in
-                    y) YES="--yes" ;;
-                    r) RECURSIVE="--recursive" ;;
-                    a) ADD="--add" ;;
-                    c) ADD="--add" ; COMMIT="--commit" ;;
-                  esac
-                done
-                shift
-                ;;
-          esac
-        done
-
-        DIR="${1:-${GIT_WORK_TREE}}"
-
-        # Check if the repository exists
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-        if ! [[ -d "${GIT_DIR}" ]] ; then
-            >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
-            exit 1
-        fi
-
-        # Source the worktree environment file
-        source_work_tree "${REPO_NAME}"
-
-        # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
-
-        # Loop over files and directories
-        while IFS= read -r -d '' i ; do
-            >&2 echo "Selecting file '$(basename "${i}")' :"
-            if [[ -n "${ADD:-}" ]] && [[ -z "${COMMIT:-}" ]] ; then
-                git --git-dir="${REPO_DIR}" --work-tree="${GIT_WORK_TREE}" add "${i}"
-            elif [[ -n "${ADD:-}" ]] && [[ -n "${COMMIT:-}" ]] ; then
-                git --git-dir="${REPO_DIR}" --work-tree="${GIT_WORK_TREE}" add "${i}"
-                git --git-dir="${REPO_DIR}" --work-tree="${GIT_WORK_TREE}" commit -sm "Add $(basename "${i}")"
-            else
-                while true ; do
-                    >&2 echo "Select action to execute:"
-                    #read -r -p "Action(SHow/Add/STatus/Commit/Next/Quit): " action
-                    select action in SHow Add STatus Commit Next Quit ; do
-                        case "${action,,}" in
-                            q|quit)
-                                QUIT='true'
-                                break
-                                ;;
-                            n|next|s|k|skip)
-                                break
-                                ;;
-                            sh|show)
-                                if command -v bat &> /dev/null; then
-                                    bat "${i}"
-                                elif command -v batcat &> /dev/null; then
-                                    batcat "${i}"
-                                elif command -v less &> /dev/null; then
-                                    less "${i}"
-                                elif command -v more &> /dev/null; then
-                                    more "${i}"
-                                else
-                                    cat "${i}"
-                                fi
-                                ;;
-                            a|add)
-                                git --git-dir="${REPO_DIR}" --work-tree="${GIT_WORK_TREE}" add "${i}"
-                                >&2 echo "Added '${i}' to staging area."
-                                break
-                                ;;
-                            st|status)
-                                git --git-dir="${REPO_DIR}" --work-tree="${GIT_WORK_TREE}" status
-                                ;;
-                            c|commit)
-                                git --git-dir="${REPO_DIR}" --work-tree="${GIT_WORK_TREE}" commit -sm "Add $(basename "${i}")"
-                                >&2 echo "Committed '${i}'."
-                                break
-                                ;;
-                            *)
-                                >&2 echo "Invalid action. Please choose from SHow,Add,STatus,Commit,Next,Quit ."
-                                ;;
-                        esac
-                    done
-                    echo
-                done
-            fi
-            if [[ -n "${QUIT:-}" ]] ; then
-                break
-            fi
-        done < <(find "${DIR}" -mindepth 1 -maxdepth 1 -type f -print0)
-
-        # Loop over directories if recursive
-        if [[ -z "${QUIT:-}" ]] && [[ -n "${RECURSIVE:-}" ]] ; then
-            while IFS= read -r -d '' i; do
-                echo "Directory encountered: $(basename "${i}")"
-                if [[ -z "${YES:-}" ]] ; then
-                    read -r -p "Do you want to enter this directory? (y/n): " dir_choice
-                    if [[ "${dir_choice,,}" =~ ^[yY]$ ]] ; then
-                        "${BASH_SOURCE##*/}" addask --recursive "${ADD:-}" "${COMMIT:-}" "${i}"
-                    fi
-                else
-                    "${BASH_SOURCE##*/}" addask --yes --recursive "${ADD:-}" "${COMMIT:-}" "${i}"
-                fi
-            done < <(find "${DIR}" -mindepth 1 -maxdepth 1 -type d -print0)
-        fi
-
-        ;;
-################################################### XXX
-    exec)
-        FILES=()
-        if [ $# -lt 1 ]; then
-            FILES=("-")
-        fi
-
-        SHELL_CMD="${SHELL:-bash}"
-        if [[ "${SHELL_CMD:-}" =~ bash ]] ; then
-            SHELL_CMD+=" -eo pipefail"
-        fi
-
-        while [ $# -gt 0 ]; do
-            case "${1:-}" in
-                -s=*|--shell=*)
-                    SHELL_CMD="${1#*=}"
-                    ;;
-                -s|--shell)
-                    SHELL_CMD="${2:-${SHELL_CMD}}"
-                    shift
-                    ;;
-                *)
-                    if [[ -f "${1}" ]] || [[ "${1}" == "-" ]] ; then
-                        FILES+=("${1}")
-                    else
-                        >&2 echo "Error: No suck file '${1}'"
-                        exit 1
-                    fi
-                    ;;
-            esac
-            shift
-        done
-
-        # Check if the repository exists
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-        if ! [[ -d "${GIT_DIR}" ]] ; then
-            >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
-            exit 1
-        fi
-
-        # Source the worktree environment file
-        source_work_tree "${REPO_NAME}"
-
-        export GIT_DIR
-        export GIT_WORK_TREE
-
-        for file in "${FILES[@]}" ; do
-            # Handle stdin if '-' is provided
-            if [[ "${file}" == "-" ]] ; then
-                cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/git-bare"
-                mkdir -p "${cache_dir}"
-                file=$(mktemp -p "${cache_dir}" exec-XXXXXX.tmp.sh)
-                cat - > "${file}"
-            fi
-            # Execute the shell command with the specified file
-            ${SHELL_CMD} "${file}"
-        done
+        shopt -u nocasematch
 
         ;;
 
@@ -884,181 +625,114 @@ case "${COMMAND}" in
             shift
         fi
         if [[ -z "${1:-}" ]] ; then
-            if [[ "${SHELL_CMD:-}" =~ bash ]] ; then
-                SHELL_ARG=("-e" "-o" "pipefail")
+            if [[ "${SHELL_CMD##*/}" == "bash" ]] ; then
+                SHELL_ARG=("-o" "pipefail")
             fi
         else
             SHELL_ARG=("${@}")
         fi
 
+        # Check that a repository name was given and that the repository exists
+        if [[ -z "${REPO_NAME}" ]] ; then
+            >&2 echo "No repository name given."
+            exit 1
+        fi
         # Check if the repository exists
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
         if ! [[ -d "${GIT_DIR}" ]] ; then
             >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
             exit 1
         fi
 
-        # Source the worktree environment file
-        source_work_tree "${REPO_NAME}"
+        # Load the saved work tree, then persist it before starting the shell
+        source_work_tree
+        save_work_tree
 
-        export GIT_DIR
-        export GIT_WORK_TREE
+        export GIT_BARE_REPO="${REPO_NAME}"
+        printf "GIT_DIR='%s'\n" "${GIT_DIR}"
+        printf "GIT_WORK_TREE='%s'\n" "${GIT_WORK_TREE}"
+        if [[ "${GIT_WORK_TREE_IS_UNSET:-}" == "true" ]]; then
+            echo "Note: GIT_WORK_TREE was not set, so it defaults to the current directory."
+        fi
+        printf "You're in a bare-repo shell session for '%s'. Type 'exit' to leave.\n" "${REPO_NAME}"
 
         # Open a shell with GIT_DIR and GIT_WORK_TREE exported
         exec "${SHELL_CMD}" "${SHELL_ARG[@]}"
 
         ;;
 
-    eval)
-        FILES=()
-
-        if [ $# -lt 1 ]; then
-            FILES=("-")
-        fi
-
-        while [ $# -gt 0 ]; do
-            if [[ -f "${1}" ]]  || [[ "${1}" == "-" ]] ; then
-                FILES+=("${1}")
-            else
-                >&2 echo "Error: No suck file '${1}'"
-                exit 1
-            fi
-            shift
-        done
-
-        # Check if the repository exists
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-        if ! [[ -d "${GIT_DIR}" ]] ; then
-            >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
-            exit 1
-        fi
-
-        # Source the worktree environment file
-        source_work_tree "${REPO_NAME}"
-
-        export GIT_DIR
-        export GIT_WORK_TREE
-
-        for file in "${FILES[@]}" ; do
-            # Handle stdin if '-' is provided
-            if [[ "${file}" == "-" ]] ; then
-                cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/git-bare"
-                mkdir -p "${cache_dir}"
-                file=$(mktemp -p "${cache_dir}" eval-XXXXXX.tmp.sh)
-                cat - > "${file}"
-            fi
-            # Read and execute files line by line
-            while IFS= read -r line ; do
-                if [[ "${line}" =~ ^(exit|bye|close|break)$ ]] ; then
-                    break
-                elif [[ "${line}" =~ ^git\  ]] ; then
-                    eval "${line}"
-                else
-                    >&2 echo "Error: Only Git commands are allowed."
-                    exit 1
-                fi
-            done < "${file}"
-        done
-
-        ;;
-
     repl)
-        MULTILINE=false
-
-        while [ $# -gt 0 ]; do
-            case "${1:-}" in
-                -m|--multiline)
-                    MULTILINE=true
-                    ;;
-                *)
-                    >&2 echo "Usage: ${SCRIPT_NAME/-/ } repl [-m|--multiline]"
-                    exit 1
-                    ;;
-            esac
-            shift
-        done
-
         # Check if the repository exists
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-        if ! [[ -d "${GIT_DIR}" ]] ; then
+        if [[ ! -d "${GIT_DIR}" ]] ; then
             >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
             exit 1
         fi
 
-        # Source the worktree environment file
-        source_work_tree "${REPO_NAME}"
+        # Load the saved work tree, then persist it before running Git
+        source_work_tree
+        save_work_tree
 
-        export GIT_DIR
-        export GIT_WORK_TREE
-
-        cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/git-bare"
-        mkdir -p "${cache_dir}"
-        file=$(mktemp -p "${cache_dir}" repl-XXXXXX.tmp.sh)
-
-        echo "Enter Git commands (type 'exit' to quit). Use 'm' or 'multiline' for multiline input."
-
+        echo "Enter Git commands (type 'exit' to quit)."
         while true ; do
-            if [[ "${MULTILINE}" == true ]]; then
-                echo -n "git> "
-                read -r line
-                if [[ "${line}" =~ ^(exit|bye|close|break)$ ]] ; then
-                    break
-                elif [[ "${line}" == "m" || "${line}" == "multiline" ]] ; then
-                    echo "Enter multiline Git command (end with Ctrl+D): "
-                    echo "git> \\"
-                    while IFS= read -r line ; do
-                        read -r -p "git> " subline
-                        if [[ "${subline}" == "exit" ]]; then
-                            break
-                        fi
-                        command+="${subline}\n"
-                    done
-                    if [[ "${command}" =~ ^git\  ]]; then
-                        eval "${command}"
-                    else
-                        >&2 echo "Error: Only Git commands are allowed."
-                        exit 1
+            # Ctrl+D (end of input) leaves the loop instead of spinning
+            read -r -p "git> " line || break
+            line="${line#git }"
+
+            [[ -z "${line}" ]] && continue
+
+            if [[ "${line}" =~ ^(exit|close|bye|break)$ ]]; then
+                break
+            elif [[ "${line}" =~ ^(m|multiline)$ ]]; then
+                cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/git-bares"
+                mkdir -p "${cache_dir}"
+                file="$(mktemp -p "${cache_dir}" git-repl-XXXXXX)"
+
+                echo "Enter Git commands, end with Ctrl+D."
+                cat > "${file}"
+
+                while IFS= read -r cmd || [[ -n "${cmd}" ]]; do
+                    cmd="${cmd#git }"
+                    [[ -z "${cmd}" ]] && continue
+
+                    echo "git> git ${cmd}"
+                    read -ra args <<< "${cmd}"
+                    git "${args[@]}" < /dev/tty && git_status=0 || git_status=$?
+                    if (( git_status != 0 )); then
+                        echo "Git exit status: ${git_status}"
+                        break
                     fi
-                elif [[ "${line}" =~ ^git\  ]]; then
-                    eval "${line}"
-                else
-                    >&2 echo "Error: Only Git commands are allowed."
-                    exit 1
-                fi
-            else
-                echo -n "git> "
-                read -r line
-                if [[ "${line}" == "exit" ]]; then
-                    break
-                elif [[ "${line}" =~ ^git\  ]]; then
-                    eval "${line}"
-                else
-                    >&2 echo "Error: Only Git commands are allowed."
-                    exit 1
-                fi
+                done < "${file}"
+
+                rm -f -- "${file}"
+                continue
+            fi
+
+            read -ra args <<< "${line}"
+            git "${args[@]}" && git_status=0 || git_status=$?
+            if (( git_status != 0 )); then
+                echo "Git exit status: ${git_status}"
             fi
         done
 
         ;;
 
     *)
-        COMMAND="${COMMAND#_}"
+        if [[ -z "${COMMAND}" ]]; then
+            usage
+            exit 1
+        fi
 
         # Check if the repository exists
-        GIT_DIR="${BARE_DIR}/${REPO_NAME}"
-        if !  [[ -d "${GIT_DIR}" ]] ; then
+        if [[ ! -d "${GIT_DIR}" ]]; then
             >&2 echo "Repository '${REPO_NAME}' does not exist in '${BARE_DIR}'."
             exit 1
         fi
 
-        # Source the worktree environment file
-        source_work_tree "${REPO_NAME}"
+        # Load the saved work tree, then persist it before running Git
+        source_work_tree
+        save_work_tree
 
-        # Run a git command on the specified repository
-        git --git-dir="${GIT_DIR}" --work-tree="${GIT_WORK_TREE:-}" "${COMMAND}" "$@"
-
-        # Save work tree directory into bare repository
-        save_work_tree "${REPO_NAME}"
+        # Run the Git command and return its exit status
+        exec git "${COMMAND}" "${@}"
 
         ;;
 
