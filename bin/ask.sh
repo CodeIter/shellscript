@@ -12,3 +12,5 @@ ask() {
         esac
     done
 }
+
+ask "${@}"
