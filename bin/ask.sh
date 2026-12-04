@@ -3,7 +3,7 @@
 ask() {
     local question="$1"
     local reply
-    while true; do
+    while true ; do
         read -r -p "$question [y/n] " reply
         case "$reply" in
             [Yy]|[Yy][Ee][Ss]) return 0 ;;
