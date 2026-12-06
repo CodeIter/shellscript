@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
 
+# ask "question" -> returns 0 only on an explicit yes (default is no).
 ask() {
-    local question="${1}"
     local reply
-    while true ; do
-        read -r -p "${question} [y/N] " reply
-        case "${reply}" in
-            [Yy]|[Yy][Ee][Ss]) return 0 ;;
-            *) return 1 ;;
-        esac
-    done
+    read -r -p "${1} [y/N] " reply || return 1
+    [[ "${reply}" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]
 }
 
 ask "${@}"
