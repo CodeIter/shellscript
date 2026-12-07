@@ -39,7 +39,7 @@ show_file() {
     elif command -v batcat >/dev/null 2>&1; then
         viewer=(batcat)
     else
-        viewer=(cat)
+        viewer=(less -N)
     fi
 
     "${viewer[@]}" -- "${file}"
