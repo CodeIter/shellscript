@@ -38,19 +38,32 @@
 #   SS_RULES_*       "LABEL@@ERE@@POINTS_PER_MATCHING_LINE@@MAX_LINES_COUNTED"
 #   SS_RC_FILES      "SHELL@@FILE@@RULES_ARRAY_NAME"  (bash, zsh or fish)
 #
+# Path tokens: file, directory and script-directory entries may use {HOME},
+# {SS_BARE_DIR}, {SS_DOTFILES_REPO_NAME} or {XDG_<NAME>_DIR}, for example
+# '{XDG_PROJECTS_DIR}/shellscript.git/bin'. An entry whose token cannot be
+# resolved is skipped. Script directories also accept * globs, e.g.
+# SS_SCRIPT_DIRS+=('{XDG_PROJECTS_DIR}/*.git/bin').
+#
+# git-bares (git-bares.sh) support: bare repositories are read from
+# SS_BARE_DIR (default: $BARE_DIR or ~/.local/share/gitbares), the one called
+# SS_DOTFILES_REPO_NAME (default "dotfiles") is treated as your dotfiles repo,
+# and each repo's worktree.env is parsed (never sourced).
+#
 # Content rules labelled "aliases", "functions", "plugin manager" and
 # "custom prompt" also feed the achievements, so keep those labels.
 
 set -euo pipefail
 shopt -s nullglob
 
-readonly VERSION="3.0.0"
+readonly VERSION="3.1.0"
 
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
   echo "score.sh requires Bash 4.4 or newer (found ${BASH_VERSION})." >&2
   exit 1
 fi
 : "${HOME:?HOME must be set}"
+# A leftover git-bares shell session must not redirect our git calls.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 XDG_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}
 XDG_DATA=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -88,9 +101,36 @@ XDG_DATA=${XDG_DATA_HOME:-$HOME/.local/share}
 : "${SS_POINTS_PATH_UNIQUE:=1}"     # PATH has no duplicate entries
 : "${SS_POINTS_ACHIEVEMENT:=0}"     # bonus points per unlocked achievement
 
+# git-bares bare repositories (text settings)
+: "${SS_BARE_DIR:=${BARE_DIR:-$XDG_DATA/gitbares}}"   # same default as git-bares.sh
+: "${SS_DOTFILES_REPO_NAME:=dotfiles}"                # <SS_BARE_DIR>/<name>.git
+: "${SS_USER_DIRS_FILE:=$XDG_CONFIG/user-dirs.dirs}"
+# Scalars listed here are text, everything else named SS_* must be an integer.
+SS_TEXT_VARS=(SS_SETTINGS_FILE SS_PLAYER SS_BARE_DIR SS_DOTFILES_REPO_NAME SS_USER_DIRS_FILE)
+
+# git-bares bare repositories (points)
+: "${SS_POINTS_BARE_REPO:=2}"           # per bare repo in SS_BARE_DIR (not dotfiles)
+: "${SS_BARE_REPO_POINT_CAP:=10}"       # cap for all those repos together
+: "${SS_POINTS_BARE_WORKTREE:=1}"       # repo has a worktree.env
+: "${SS_POINTS_BARE_REMOTE:=1}"         # repo has a remote configured
+: "${SS_POINTS_BARE_COMMITS:=1}"        # repo has at least one commit
+: "${SS_POINTS_BARE_UNTRACKED_OFF:=1}"  # dotfiles repo hides untracked files
+: "${SS_POINTS_TRACKED_DOTFILE:=1}"     # per tracked file from SS_DOTFILES
+: "${SS_TRACKED_DOTFILE_CAP:=10}"
+: "${SS_POINTS_GIT_LOCAL_WIRED:=1}"     # git config.local actually included
+: "${SS_POINTS_VERSIONED_SCRIPTS:=2}"   # script dir lives inside a git repo
+
+# XDG user directories
+: "${SS_POINTS_USER_DIRS_FILE:=2}"      # user-dirs.dirs exists
+: "${SS_POINTS_XDG_DIR:=1}"             # per XDG_*_DIR that exists (file or env)
+: "${SS_POINTS_XDG_FALLBACK:=1}"        # per spec-default dir that exists, var unset
+
 # Tiered bonuses, "MIN:POINTS": the highest tier reached is awarded.
 SS_HISTORY_TIERS=("100:2" "1000:3" "5000:5")     # by history lines per file
 SS_RC_SIZE_TIERS=("30:1" "100:2" "300:3")        # by non-comment rc lines
+SS_REPO_COMMIT_TIERS=("1:1" "25:2" "100:3" "500:5")  # dotfiles repo commits
+SS_REPO_TRACKED_TIERS=("10:1" "50:2" "200:3")        # files tracked in dotfiles repo
+SS_TEMPLATES_TIERS=("1:1" "5:2" "10:3")              # files in the Templates dir
 
 # Optional per-category ceilings (0/unset = unlimited), e.g. SS_CATEGORY_CAPS[content]=60
 declare -A SS_CATEGORY_CAPS=()
@@ -133,7 +173,10 @@ SS_RANKS=(
 : "${SS_ACH_EXPLORER_DIRS:=10}"       # Explorer
 : "${SS_ACH_BIG_RC_LINES:=300}"       # Heavyweight
 : "${SS_ACH_CENTURION_SCORE:=100}"
-: "${SS_ACH_OVERACHIEVER:=15}"        # unlocked achievements needed
+: "${SS_ACH_OVERACHIEVER:=20}"        # unlocked achievements needed
+: "${SS_ACH_BARE_REPOS:=3}"           # Repo Keeper: bare repos besides dotfiles
+: "${SS_ACH_XDG_USER_DIRS:=6}"        # User Dirs Curator: existing XDG_*_DIR dirs
+: "${SS_ACH_TEMPLATES:=3}"            # Template Author: files in Templates
 
 # ---------------------------------------------------------------------------
 # Files, directories, variables and tools to inspect
@@ -162,6 +205,7 @@ SS_DOTFILES=(
   "$XDG_CONFIG/htop/htoprc" "$XDG_CONFIG/bat/config" "$HOME/.ripgreprc"
   "$HOME/.editorconfig" "$HOME/.curlrc" "$HOME/.wgetrc" "$HOME/.npmrc"
   "$HOME/.ssh/config"
+  "$XDG_CONFIG/user-dirs.dirs" "$XDG_CONFIG/user-dirs.locale"
 )
 
 # Local overrides show personal tailoring (SS_POINTS_LOCAL each)
@@ -169,7 +213,8 @@ SS_LOCAL_FILES=(
   "$HOME/.bashrc.local" "$HOME/.bash_profile.local" "$HOME/.profile.local"
   "$HOME/.zshrc.local" "$HOME/.zshenv.local"
   "$XDG_CONFIG/fish/local.fish"
-  "$HOME/.gitconfig.local" "$HOME/.vimrc.local" "$HOME/.tmux.conf.local"
+  "$HOME/.gitconfig.local" "$XDG_CONFIG/git/config.local"
+  "$HOME/.vimrc.local" "$HOME/.tmux.conf.local"
   "$HOME/.aliases.local" "$HOME/.localrc"
 )
 
@@ -202,17 +247,44 @@ SS_DIRS=(
   "$HOME/.asdf" "$XDG_DATA/mise" "$HOME/.sdkman" "$HOME/.fzf" "$HOME/go"
   "$HOME/.ssh" "$HOME/.gnupg" "$HOME/.password-store"
   "$HOME/.dotfiles" "$HOME/dotfiles"
+  '{SS_BARE_DIR}@@2'
   "$HOME/src" "$HOME/projects" "$HOME/code" "$HOME/dev" "$HOME/workspace"
 )
 
-# Dotfile repositories / managers: any hit awards SS_POINTS_DOTFILE_REPO once
+# Dotfile repositories / managers, first valid one wins (SS_POINTS_DOTFILE_REPO).
+# Bare repos (git-bares) and normal clones with a .git directory both work.
 SS_DOTFILE_REPOS=(
+  '{SS_BARE_DIR}/{SS_DOTFILES_REPO_NAME}.git'
   "$HOME/.dotfiles" "$HOME/dotfiles" "$HOME/.cfg" "$XDG_CONFIG/dotfiles"
-  "$XDG_DATA/chezmoi" "$XDG_DATA/yadm/repo.git" "$HOME/.local/share/chezmoi"
+  "$XDG_DATA/chezmoi" "$XDG_DATA/yadm/repo.git"
 )
 
 # Personal script directories
-SS_SCRIPT_DIRS=("$HOME/.local/bin" "$HOME/bin" "$HOME/.bin" "$HOME/scripts")
+SS_SCRIPT_DIRS=(
+  "$HOME/.local/bin" "$HOME/bin" "$HOME/.bin" "$HOME/scripts"
+  '{XDG_PROJECTS_DIR}/shellscript.git/bin'
+)
+
+# Git "main@@local" config pairs: the local file counts as wired when the main
+# file includes it (SS_POINTS_GIT_LOCAL_WIRED)
+SS_GIT_LOCAL_PAIRS=(
+  "$HOME/.gitconfig@@$HOME/.gitconfig.local"
+  "$XDG_CONFIG/git/config@@$XDG_CONFIG/git/config.local"
+)
+
+# XDG user directories: "NAME@@SPEC_DEFAULT_PATH@@EXTRA_POINTS". Definitions in
+# user-dirs.dirs and XDG_<NAME>_DIR environment variables (env wins) are found
+# automatically, even for names not listed here; this list adds the fallback
+# path used when no definition exists and per-directory bonus points.
+SS_XDG_DIRS=(
+  "DESKTOP@@$HOME/Desktop@@0"   "DOWNLOAD@@$HOME/Downloads@@0"
+  "TEMPLATES@@$HOME/Templates@@1" "PUBLICSHARE@@$HOME/Public@@0"
+  "DOCUMENTS@@$HOME/Documents@@0" "MUSIC@@$HOME/Music@@0"
+  "PICTURES@@$HOME/Pictures@@0"   "VIDEOS@@$HOME/Videos@@0"
+  "PROJECTS@@$HOME/Projects@@1"
+)
+# XDG_<NAME>_DIR names to ignore (XDG_RUNTIME_DIR is not a user directory)
+SS_XDG_DIR_IGNORE=(RUNTIME)
 
 # Environment variables that are set (default SS_POINTS_ENV each)
 SS_ENV_VARS=(
@@ -250,6 +322,10 @@ SS_RC_FILES=(
   "bash@@$HOME/.bashrc@@SS_RULES_BASH"
   "zsh@@${ZDOTDIR:-$HOME}/.zshrc@@SS_RULES_ZSH"
   "fish@@$XDG_CONFIG/fish/config.fish@@SS_RULES_FISH"
+  "git@@$HOME/.gitconfig@@SS_RULES_GIT"
+  "git@@$HOME/.gitconfig.local@@SS_RULES_GIT"
+  "git@@$XDG_CONFIG/git/config@@SS_RULES_GIT"
+  "git@@$XDG_CONFIG/git/config.local@@SS_RULES_GIT"
 )
 
 SS_RULES_BASH=(
@@ -310,11 +386,24 @@ SS_RULES_FISH=(
   'colour setup@@set[[:space:]]+-[A-Za-z]+[[:space:]]+fish_(color|pager_color)@@1@@5'
 )
 
+# Git config files (also used for the *.local variants)
+SS_RULES_GIT=(
+  'user identity@@^[[:space:]]*(name|email)[[:space:]]*=@@1@@2'
+  'commit signing@@(signingkey|gpgsign|gpg\.format)@@2@@1'
+  'alias section@@^[[:space:]]*\[alias\]@@2@@1'
+  'includes@@^[[:space:]]*\[(include|includeIf[^]]*)\]@@2@@2'
+  'core tuning@@^[[:space:]]*(editor|pager|excludesfile|autocrlf|fsmonitor)[[:space:]]*=@@1@@3'
+  'workflow defaults@@^[[:space:]]*(defaultBranch|autoStash|autostash|autoSetupRemote|autosetupremote|rebase|conflictStyle|rerere)[[:space:]]*=@@1@@4'
+  'diff/merge tools@@(difftool|mergetool|\[diff|\[merge|delta|diff-so-fancy)@@1@@3'
+  'url rewrites@@^[[:space:]]*\[url[[:space:]]@@1@@3'
+  'credential helper@@^[[:space:]]*(helper[[:space:]]*=|\[credential)@@1@@2'
+)
+
 # ---------------------------------------------------------------------------
 # Internal state (not meant for configuration)
 # ---------------------------------------------------------------------------
 
-readonly -a CATEGORIES=(config local history misc dirs dotfiles scripts environment tools content bonus)
+readonly -a CATEGORIES=(config local history misc dirs dotfiles repos xdg scripts environment tools content bonus)
 
 declare -A SS_KNOWN_SET=()
 mapfile -t SS_KNOWN_VARS < <(compgen -v SS_ | grep -vx 'SS_KNOWN_VARS\|SS_KNOWN_SET' | sort)
@@ -333,8 +422,16 @@ RC_ANALYZED=0; SYNTAX_OK_COUNT=0; COMMENTED_COUNT=0; MAX_RC_LINES=0
 TIER_PTS=0; TIER_MIN=0
 RANK_NAME=""; RANK_MIN=0; NEXT_NAME=""; NEXT_MIN=0
 SETTINGS_FILE=""; SETTINGS_EXPLICIT=0
+HAVE_GIT=0
+DOTFILE_REPO_PATH=""; DOTFILE_REPO_BARE=0; DOTFILES_IN_HOME=0; DOTFILES_REMOTE=0
+TRACKED_DOTFILES=0; BARE_REPO_COUNT=0; GITBARES_MANAGED=0; GIT_LOCAL_WIRED=0
+XDG_DIRS_FOUND=0; PROJECTS_DIR_OK=0; TEMPLATE_FILES=0; VERSIONED_SCRIPT_DIRS=0
+XDG_RESOLVED=""; XDG_RESOLVED_SRC=""; WT_RESULT=""; VERSIONED_BY=""
+RI_COMMITS=0; RI_REMOTE=0; RI_HIDE_UNTRACKED=0; RI_HAS_ENV=0; RI_WT=""
 
 declare -A CATEGORY_RAW=() CATEGORY_SCORES=() RC_SEEN=()
+declare -A XDG_DIR_MAP=() XDG_DIR_SRC=() XDG_DEFAULT_MAP=() XDG_EXTRA=() XDG_EXIST=()
+declare -A BARE_WORKTREES=()
 for _cat in "${CATEGORIES[@]}"; do
   CATEGORY_RAW[$_cat]=0
   CATEGORY_SCORES[$_cat]=0
@@ -489,7 +586,7 @@ parse_args() {
 validate_settings() {
   local v decl flags k
   for v in "${SS_KNOWN_VARS[@]}"; do
-    case $v in SS_SETTINGS_FILE|SS_PLAYER) continue ;; esac
+    [[ " ${SS_TEXT_VARS[*]} " == *" $v "* ]] && continue
     [[ -v $v ]] || continue
     decl=$(declare -p "$v"); flags=${decl#declare }; flags=${flags%% *}
     [[ $flags == *[aA]* ]] && continue
@@ -520,11 +617,334 @@ score_paths() {
   for entry in "${_paths[@]}"; do
     path=${entry%%@@*}; pts=$default_pts
     if [[ $entry == *@@* ]]; then pts=${entry#*@@}; fi
+    expand_tokens "$path" || continue
+    path=$REPLY
     if path_exists "$type" "$path"; then
       FOUND=$((FOUND + 1))
       record "$category" "$pts" "$label: $(show_path "$path")"
     fi
   done
+}
+
+# ---------------------------------------------------------------------------
+# XDG user directories and path tokens
+# ---------------------------------------------------------------------------
+
+xdg_ignored() {
+  local i
+  for i in "${SS_XDG_DIR_IGNORE[@]}"; do
+    [[ $i == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# Parse user-dirs.dirs (never sourced) and XDG_*_DIR environment variables.
+load_xdg_dirs() {
+  local entry name rest path extra line val v
+  for entry in "${SS_XDG_DIRS[@]}"; do
+    name=${entry%%@@*}; rest=${entry#*@@}
+    path=${rest%%@@*}; extra=0
+    if [[ $rest == *@@* ]]; then extra=${rest#*@@}; fi
+    XDG_DEFAULT_MAP[$name]=$path
+    XDG_EXTRA[$name]=$extra
+  done
+
+  if [[ -r $SS_USER_DIRS_FILE ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ ^[[:space:]]*(XDG_[A-Z_]+_DIR)=(.*)$ ]]; then
+        name=${BASH_REMATCH[1]}; val=${BASH_REMATCH[2]}
+        v=${name#XDG_}
+        if xdg_ignored "${v%_DIR}"; then continue; fi
+        val=${val%"${val##*[![:space:]]}"}
+        case $val in
+          \"*\"|\'*\') val=${val:1:${#val}-2} ;;
+        esac
+        val=${val//'${HOME}'/"$HOME"}
+        val=${val//'$HOME'/"$HOME"}
+        XDG_DIR_MAP[$name]=$val
+        XDG_DIR_SRC[$name]="user-dirs.dirs"
+      fi
+    done < "$SS_USER_DIRS_FILE"
+  fi
+
+  # shellcheck disable=SC2046
+  for v in $(compgen -v XDG_); do
+    [[ $v =~ ^XDG_[A-Z_]+_DIR$ ]] || continue
+    name=${v#XDG_}
+    if xdg_ignored "${name%_DIR}"; then continue; fi
+    XDG_DIR_MAP[$v]=${!v}
+    XDG_DIR_SRC[$v]="environment"
+  done
+}
+
+# resolve_xdg NAME (e.g. PROJECTS) -> XDG_RESOLVED / XDG_RESOLVED_SRC.
+# Returns 1 when undefined, unresolvable or disabled (set to $HOME per spec).
+resolve_xdg() {
+  local name=$1 key="XDG_$1_DIR" dir=""
+  XDG_RESOLVED=""; XDG_RESOLVED_SRC=""
+  if [[ -n ${XDG_DIR_MAP[$key]+x} ]]; then
+    dir=${XDG_DIR_MAP[$key]}; XDG_RESOLVED_SRC=${XDG_DIR_SRC[$key]}
+  elif [[ -n ${XDG_DEFAULT_MAP[$name]:-} ]]; then
+    dir=${XDG_DEFAULT_MAP[$name]}; XDG_RESOLVED_SRC="default"
+  fi
+  dir=${dir%/}
+  if [[ -z $dir || $dir == *'$'* || $dir == "$HOME" ]]; then
+    XDG_RESOLVED_SRC=""
+    return 1
+  fi
+  XDG_RESOLVED=$dir
+}
+
+# expand_tokens STRING -> REPLY. Returns 1 if a {TOKEN} cannot be resolved.
+expand_tokens() {
+  local s=$1 name val n=0
+  local re='\{([A-Za-z0-9_]+)\}'
+  while [[ $s =~ $re ]]; do
+    name=${BASH_REMATCH[1]}; val=""
+    case $name in
+      HOME)      val=$HOME ;;
+      XDG_*_DIR) name=${name#XDG_}
+                 if resolve_xdg "${name%_DIR}"; then val=$XDG_RESOLVED; fi
+                 name="XDG_${name}" ;;
+      SS_*)      if [[ -v $name ]]; then val=${!name}; fi ;;
+    esac
+    if [[ -z $val ]] || (( ++n > 10 )); then REPLY=""; return 1; fi
+    s=${s/"{$name}"/"$val"}
+  done
+  REPLY=$s
+}
+
+score_xdg_dirs() {
+  local key name dir src pts count
+  local -a names=()
+
+  if [[ -f $SS_USER_DIRS_FILE ]]; then
+    record xdg "$SS_POINTS_USER_DIRS_FILE" "user directories file: $(show_path "$SS_USER_DIRS_FILE")"
+  fi
+
+  for key in "${!XDG_DIR_MAP[@]}"; do
+    name=${key#XDG_}; names+=("${name%_DIR}")
+  done
+  names+=("${!XDG_DEFAULT_MAP[@]}")
+  mapfile -t names < <(printf '%s\n' "${names[@]}" | sort -u)
+
+  for name in "${names[@]}"; do
+    [[ -n $name ]] || continue
+    resolve_xdg "$name" || continue
+    dir=$XDG_RESOLVED; src=$XDG_RESOLVED_SRC
+    [[ -d $dir ]] || continue
+    if [[ $src == default ]]; then pts=$SS_POINTS_XDG_FALLBACK; else pts=$SS_POINTS_XDG_DIR; fi
+    pts=$((pts + ${XDG_EXTRA[$name]:-0}))
+    XDG_DIRS_FOUND=$((XDG_DIRS_FOUND + 1))
+    XDG_EXIST[$name]=1
+    record xdg "$pts" "XDG_${name}_DIR ($src): $(show_path "$dir")"
+  done
+
+  if [[ -n ${XDG_EXIST[PROJECTS]:-} ]]; then PROJECTS_DIR_OK=1; fi
+
+  if [[ -n ${XDG_EXIST[TEMPLATES]:-} ]]; then
+    resolve_xdg TEMPLATES || true
+    count=$(find "$XDG_RESOLVED" -type f 2>/dev/null | wc -l || true)
+    TEMPLATE_FILES=${count//[[:space:]]/}; TEMPLATE_FILES=${TEMPLATE_FILES:-0}
+    tier_points "$TEMPLATE_FILES" SS_TEMPLATES_TIERS
+    if (( TIER_PTS > 0 )); then
+      record xdg "$TIER_PTS" "templates: $TEMPLATE_FILES files in $(show_path "$XDG_RESOLVED") (tier >= $TIER_MIN)"
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Git: git-bares repositories, dotfiles repo, local git config
+# ---------------------------------------------------------------------------
+
+is_git_dir() { [[ -f $1/HEAD && -d $1/objects && -d $1/refs ]]; }
+
+# read_worktree_env FILE -> WT_RESULT. Parses GIT_WORK_TREE="..." written by
+# git-bares (which stores a literal ${HOME}); the file is never sourced.
+read_worktree_env() {
+  local line val
+  WT_RESULT=""
+  [[ -f $1 ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?GIT_WORK_TREE=(.*)$ ]]; then
+      val=${BASH_REMATCH[2]}
+      val=${val%"${val##*[![:space:]]}"}
+      case $val in
+        \"*\"|\'*\') val=${val:1:${#val}-2} ;;
+      esac
+      val=${val//'${HOME}'/"$HOME"}
+      val=${val//'$HOME'/"$HOME"}
+      if [[ $val == "~" || $val == "~/"* ]]; then val=$HOME${val#"~"}; fi
+      WT_RESULT=${val%/}
+    fi
+  done < "$1"
+  [[ -n $WT_RESULT ]]
+}
+
+# inspect_repo GIT_DIR -> RI_* (remote, commits, hidden untracked, worktree.env)
+inspect_repo() {
+  local d=$1 n
+  RI_COMMITS=0; RI_REMOTE=0; RI_HIDE_UNTRACKED=0; RI_HAS_ENV=0; RI_WT=""
+  if [[ -r $d/config ]]; then
+    if grep -q '^\[remote "' "$d/config" 2>/dev/null; then RI_REMOTE=1; fi
+    if grep -qiE '^[[:space:]]*showUntrackedFiles[[:space:]]*=[[:space:]]*(no|false|off)' "$d/config" 2>/dev/null; then
+      RI_HIDE_UNTRACKED=1
+    fi
+  fi
+  if read_worktree_env "$d/worktree.env"; then RI_HAS_ENV=1; RI_WT=$WT_RESULT; fi
+  if (( HAVE_GIT )); then
+    n=$(git --git-dir="$d" rev-list --count --all 2>/dev/null || true)
+    [[ $n =~ ^[0-9]+$ ]] || n=0
+    RI_COMMITS=$n
+  elif compgen -G "$d/refs/heads/*" >/dev/null || [[ -s $d/packed-refs ]]; then
+    RI_COMMITS=1
+  fi
+}
+
+# score_dotfile_repo DIR: scores a bare or regular dotfiles repository.
+score_dotfile_repo() {
+  local d=${1%/} gd ref f rel wt kind cnt pts
+  local -a tracked=()
+  local -A tset=()
+
+  gd=$d
+  if [[ -d $d/.git ]]; then gd=$d/.git; fi
+  is_git_dir "$gd" || return 1
+
+  DOTFILE_REPO=1; DOTFILE_REPO_PATH=$d; kind="clone"
+  if [[ $gd == "$d" ]]; then DOTFILE_REPO_BARE=1; kind="bare"; fi
+  record dotfiles "$SS_POINTS_DOTFILE_REPO" "dotfiles repository ($kind): $(show_path "$d")"
+
+  inspect_repo "$gd"
+  wt=${RI_WT:-$HOME}
+  if (( RI_HAS_ENV )); then
+    GITBARES_MANAGED=$((GITBARES_MANAGED + 1))
+    record dotfiles "$SS_POINTS_BARE_WORKTREE" "git-bares worktree.env: work tree $(show_path "$wt")"
+    if [[ $wt == "$HOME" ]]; then DOTFILES_IN_HOME=1; fi
+  fi
+  if (( RI_HIDE_UNTRACKED )); then
+    record dotfiles "$SS_POINTS_BARE_UNTRACKED_OFF" "dotfiles repo hides untracked files"
+  fi
+  if (( RI_REMOTE )); then
+    DOTFILES_REMOTE=1
+    record dotfiles "$SS_POINTS_BARE_COMMITS" "dotfiles repo has a remote"
+  fi
+  tier_points "$RI_COMMITS" SS_REPO_COMMIT_TIERS
+  if (( TIER_PTS > 0 )); then
+    record dotfiles "$TIER_PTS" "dotfiles repo history: $RI_COMMITS commits (tier >= $TIER_MIN)"
+  fi
+
+  if (( HAVE_GIT )); then
+    ref=HEAD
+    if ! git --git-dir="$gd" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+      ref=$(git --git-dir="$gd" for-each-ref --count=1 --format='%(refname)' refs/heads 2>/dev/null || true)
+    fi
+    if [[ -n $ref ]]; then
+      mapfile -d '' -t tracked < <(git --git-dir="$gd" ls-tree -r -z --name-only "$ref" 2>/dev/null || true)
+    fi
+    tier_points "${#tracked[@]}" SS_REPO_TRACKED_TIERS
+    if (( TIER_PTS > 0 )); then
+      record dotfiles "$TIER_PTS" "dotfiles repo tracks ${#tracked[@]} files (tier >= $TIER_MIN)"
+    fi
+    for f in "${tracked[@]}"; do tset[$f]=1; done
+    cnt=0
+    for f in "${SS_DOTFILES[@]}"; do
+      [[ -f $f && $f == "$wt"/* ]] || continue
+      rel=${f#"$wt"/}
+      if [[ -n ${tset[$rel]:-} ]]; then cnt=$((cnt + 1)); fi
+    done
+    TRACKED_DOTFILES=$cnt
+    pts=$(( cnt * SS_POINTS_TRACKED_DOTFILE ))
+    (( pts > SS_TRACKED_DOTFILE_CAP )) && pts=$SS_TRACKED_DOTFILE_CAP
+    if (( pts > 0 )); then
+      record dotfiles "$pts" "tracked dotfiles: $cnt of your config files (capped at $SS_TRACKED_DOTFILE_CAP points)"
+    fi
+  fi
+  return 0
+}
+
+# Dotfiles repo first, then every other <SS_BARE_DIR>/*.git repository.
+score_git_repos() {
+  local repo d name pts used=0 remaining dl
+  local -a detail=()
+
+  for repo in "${SS_DOTFILE_REPOS[@]}"; do
+    expand_tokens "$repo" || continue
+    if score_dotfile_repo "$REPLY"; then break; fi
+  done
+
+  for d in "${SS_BARE_DIR%/}"/*.git; do
+    [[ -d $d ]] || continue
+    [[ ${d%/} == "${DOTFILE_REPO_PATH%/}" ]] && continue
+    is_git_dir "$d" || continue
+    name=${d##*/}; name=${name%.git}
+    BARE_REPO_COUNT=$((BARE_REPO_COUNT + 1))
+    inspect_repo "$d"
+
+    pts=$SS_POINTS_BARE_REPO; detail=()
+    if (( RI_HAS_ENV )); then
+      GITBARES_MANAGED=$((GITBARES_MANAGED + 1))
+      pts=$((pts + SS_POINTS_BARE_WORKTREE))
+      detail+=("work tree $(show_path "$RI_WT")")
+      if [[ $RI_WT != "$HOME" ]]; then BARE_WORKTREES[$name]=$RI_WT; fi
+    fi
+    if (( RI_REMOTE )); then
+      pts=$((pts + SS_POINTS_BARE_REMOTE)); detail+=("remote")
+    fi
+    if (( RI_COMMITS > 0 )); then
+      pts=$((pts + SS_POINTS_BARE_COMMITS)); detail+=("$RI_COMMITS commits")
+    fi
+
+    remaining=$((SS_BARE_REPO_POINT_CAP - used))
+    (( pts > remaining )) && pts=$remaining
+    if (( pts > 0 )); then
+      used=$((used + pts))
+      dl=""
+      if (( ${#detail[@]} > 0 )); then
+        printf -v dl ' [%s]' "$(IFS=,; echo "${detail[*]}" | sed 's/,/, /g')"
+      fi
+      record repos "$pts" "git-bares repo: $name$dl (capped at $SS_BARE_REPO_POINT_CAP points total)"
+    fi
+  done
+}
+
+# A local git config only counts when the main config includes it.
+score_git_local_wiring() {
+  local pair loc m base_re
+  local -a mains=()
+  for pair in "${SS_GIT_LOCAL_PAIRS[@]}"; do mains+=("${pair%%@@*}"); done
+  for pair in "${SS_GIT_LOCAL_PAIRS[@]}"; do
+    loc=${pair#*@@}
+    [[ -f $loc ]] || continue
+    base_re=${loc##*/}; base_re=${base_re//./\\.}
+    for m in "${mains[@]}"; do
+      [[ -f $m ]] || continue
+      if grep -qE -- "(^|[^A-Za-z0-9_])${base_re}" "$m" 2>/dev/null; then
+        GIT_LOCAL_WIRED=$((GIT_LOCAL_WIRED + 1))
+        record local "$SS_POINTS_GIT_LOCAL_WIRED" "git local config included: $(show_path "$loc") via $(show_path "$m")"
+        break
+      fi
+    done
+  done
+}
+
+# dir_is_versioned DIR -> VERSIONED_BY. True when DIR (or a parent below $HOME)
+# is a git work tree or the work tree of a git-bares repository.
+dir_is_versioned() {
+  local p=${1%/} name
+  VERSIONED_BY=""
+  while [[ -n $p && $p != "$HOME" ]]; do
+    if [[ -e $p/.git ]]; then
+      VERSIONED_BY="git repo $(show_path "$p")"; return 0
+    fi
+    for name in "${!BARE_WORKTREES[@]}"; do
+      if [[ ${BARE_WORKTREES[$name]} == "$p" ]]; then
+        VERSIONED_BY="git-bares repo '$name'"; return 0
+      fi
+    done
+    p=${p%/*}
+  done
+  return 1
 }
 
 score_history() {
@@ -545,7 +965,7 @@ score_history() {
 
 # Dotfile managers: symlinked dotfiles and a dotfiles repository
 score_dotfile_extras() {
-  local f repo pts
+  local f pts
   for f in "${SS_DOTFILES[@]}" "${SS_LOCAL_FILES[@]}"; do
     [[ -L $f && -e $f ]] && SYMLINKS=$((SYMLINKS + 1))
   done
@@ -554,22 +974,29 @@ score_dotfile_extras() {
   if (( pts > 0 )); then
     record dotfiles "$pts" "symlinked dotfiles: $SYMLINKS (capped at $SS_SYMLINK_POINT_CAP points)"
   fi
-
-  for repo in "${SS_DOTFILE_REPOS[@]}"; do
-    if [[ -d $repo/.git || -f $repo/HEAD || -d $repo/refs ]]; then
-      DOTFILE_REPO=1
-      record dotfiles "$SS_POINTS_DOTFILE_REPO" "dotfiles repository: $(show_path "$repo")"
-      break
-    fi
-  done
 }
 
 score_scripts() {
-  local dir file points n
-  local -a execs=()
-  for dir in "${SS_SCRIPT_DIRS[@]}"; do
-    [[ -d $dir ]] || continue
+  local dir file points n entry
+  local -a execs=() dirs=() matches=()
+  local -A seen_dirs=()
+  for entry in "${SS_SCRIPT_DIRS[@]}"; do
+    expand_tokens "$entry" || continue
+    if [[ $REPLY == *'*'* || $REPLY == *'?'* ]]; then
+      mapfile -t matches < <(compgen -G "$REPLY" || true)
+      dirs+=("${matches[@]}")
+    else
+      dirs+=("$REPLY")
+    fi
+  done
+  for dir in "${dirs[@]}"; do
+    [[ -d $dir && -z ${seen_dirs[$dir]:-} ]] || continue
+    seen_dirs[$dir]=1
     record scripts "$SS_POINTS_SCRIPT_DIR" "directory: $(show_path "$dir")"
+    if dir_is_versioned "$dir"; then
+      VERSIONED_SCRIPT_DIRS=$((VERSIONED_SCRIPT_DIRS + 1))
+      record scripts "$SS_POINTS_VERSIONED_SCRIPTS" "version-controlled scripts: $(show_path "$dir") ($VERSIONED_BY)"
+    fi
     for file in "$dir"/*; do
       if [[ -f $file && -x $file ]]; then
         execs+=("$file")
@@ -666,9 +1093,9 @@ analyze_rc() {
   local -a _lines=() cmd=()
 
   [[ -f $file && -r $file ]] || return 0
-  base=${file##*/}
+  base=$(show_path "$file")
 
-  content=$(grep -Ev '^[[:space:]]*(#|$)' -- "$file" 2>/dev/null || true)
+  content=$(grep -Ev '^[[:space:]]*([#;]|$)' -- "$file" 2>/dev/null || true)
   if [[ -n $content ]]; then
     mapfile -t _lines <<<"$content"
     code_lines=${#_lines[@]}
@@ -686,7 +1113,7 @@ analyze_rc() {
   fi
 
   # Documentation
-  comment_lines=$(grep -Ec '^[[:space:]]*#' -- "$file" 2>/dev/null || true)
+  comment_lines=$(grep -Ec '^[[:space:]]*[#;]' -- "$file" 2>/dev/null || true)
   comment_lines=${comment_lines:-0}
   if (( comment_lines >= SS_COMMENT_MIN_LINES )); then
     COMMENTED_COUNT=$((COMMENTED_COUNT + 1))
@@ -699,6 +1126,7 @@ analyze_rc() {
       bash) cmd=(bash -n) ;;
       zsh)  cmd=(zsh -n) ;;
       fish) cmd=(fish --no-execute) ;;
+      git)  cmd=(git config --list --file) ;;
     esac
     if (( ${#cmd[@]} > 0 )) && command -v "${cmd[0]}" >/dev/null 2>&1 \
        && "${cmd[@]}" "$file" >/dev/null 2>&1; then
@@ -754,7 +1182,10 @@ unlocked_count() {
 }
 
 check_achievements() {
-  local rc_shells=${#RC_SEEN[@]}
+  local polyglot=0
+  if [[ -n ${RC_SEEN[bash]:-} && -n ${RC_SEEN[zsh]:-} && -n ${RC_SEEN[fish]:-} ]]; then
+    polyglot=1
+  fi
   local all_syntax=0
   (( RC_ANALYZED > 0 && SYNTAX_OK_COUNT == RC_ANALYZED )) && all_syntax=1
 
@@ -772,12 +1203,22 @@ check_achievements() {
   achieve "Fully Equipped"    "$SS_ACH_ENV_VARS or more tracked environment variables are set." $(( ENV_SET_COUNT >= SS_ACH_ENV_VARS ))
   achieve "XDG Citizen"       "$SS_ACH_XDG_VARS or more XDG_*_HOME variables are set." $(( XDG_COUNT >= SS_ACH_XDG_VARS ))
   achieve "Tidy PATH"         "PATH is long enough and free of duplicates." $(( PATH_TIDY ))
-  achieve "Polyglot"          "Has analysable rc files for bash, zsh and fish." $(( rc_shells >= 3 ))
+  achieve "Polyglot"          "Has analysable rc files for bash, zsh and fish." $(( polyglot ))
   achieve "Alias Addict"      "Defines $SS_ACH_ALIASES or more aliases across your rc files." $(( ALIAS_TOTAL >= SS_ACH_ALIASES ))
   achieve "Function Junkie"   "Defines $SS_ACH_FUNCTIONS or more functions across your rc files." $(( FUNCTION_TOTAL >= SS_ACH_FUNCTIONS ))
   achieve "Prompt Artist"     "Customises the prompt in an rc file." $(( PROMPT_COUNT >= 1 ))
   achieve "Plugin Collector"  "Uses a plugin manager or framework in an rc file." $(( PLUGIN_COUNT >= 1 ))
   achieve "Version Controlled" "Keeps dotfiles in a repository or dotfile manager." $(( DOTFILE_REPO ))
+  achieve "Bare Metal"        "Dotfiles live in a bare git repository." $(( DOTFILE_REPO_BARE ))
+  achieve "Bare Manager"      "At least one repo is managed by git-bares (has worktree.env)." $(( GITBARES_MANAGED >= 1 ))
+  achieve "Home Sweet Home"   "The dotfiles repo's work tree is your home directory." $(( DOTFILES_IN_HOME ))
+  achieve "Off-site Backup"   "The dotfiles repo has a remote configured." $(( DOTFILES_REMOTE ))
+  achieve "Repo Keeper"       "Keeps $SS_ACH_BARE_REPOS or more other bare repos in $(show_path "$SS_BARE_DIR")." $(( BARE_REPO_COUNT >= SS_ACH_BARE_REPOS ))
+  achieve "Git Tailor"        "A local git config file is actually included by the main one." $(( GIT_LOCAL_WIRED >= 1 ))
+  achieve "User Dirs Curator" "$SS_ACH_XDG_USER_DIRS or more XDG_*_DIR directories exist." $(( XDG_DIRS_FOUND >= SS_ACH_XDG_USER_DIRS ))
+  achieve "Project Manager"   "XDG_PROJECTS_DIR exists." $(( PROJECTS_DIR_OK ))
+  achieve "Template Author"   "The Templates directory holds $SS_ACH_TEMPLATES or more files." $(( TEMPLATE_FILES >= SS_ACH_TEMPLATES ))
+  achieve "Versioned Scripts" "A personal script directory lives inside a git repository." $(( VERSIONED_SCRIPT_DIRS >= 1 ))
   achieve "Symlink Sorcerer"  "$SS_ACH_SYMLINKS or more dotfiles are symlinks." $(( SYMLINKS >= SS_ACH_SYMLINKS ))
   achieve "Modern Toolchain"  "$SS_ACH_TOOLCHAIN or more tracked tools are installed." $(( TOOL_COUNT >= SS_ACH_TOOLCHAIN ))
   achieve "Explorer"          "$SS_ACH_EXPLORER_DIRS or more tracked directories exist." $(( DIR_FOUND >= SS_ACH_EXPLORER_DIRS ))
@@ -908,6 +1349,8 @@ main() {
   fi
   setup_colour
   PLAYER=${SS_PLAYER:-${USER:-$(id -un)}}
+  if command -v git >/dev/null 2>&1; then HAVE_GIT=1; fi
+  load_xdg_dirs
 
   score_paths f config  "$SS_POINTS_CONFIG" "config"         SS_DOTFILES;    CONFIG_FOUND=$FOUND
   score_paths f local   "$SS_POINTS_LOCAL"  "local override" SS_LOCAL_FILES; LOCAL_FOUND=$FOUND
@@ -915,6 +1358,9 @@ main() {
   score_paths f misc    "$SS_POINTS_MISC"   "misc"           SS_MISC_FILES
   score_paths d dirs    "$SS_POINTS_DIR"    "directory"      SS_DIRS;        DIR_FOUND=$FOUND
   score_dotfile_extras
+  score_git_repos
+  score_git_local_wiring
+  score_xdg_dirs
   score_scripts
   score_environment
   score_tools
