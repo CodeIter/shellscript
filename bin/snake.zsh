@@ -38,6 +38,12 @@ typeset -a SHRINK_EMOJI=( 🍏 🍋 $'\U0001F34B\u200D\U0001F7E9' )
 #   1st entry = 🌶 + VS16 (hot pepper)
 typeset -a KILL_EMOJI=( $'\U0001F336\uFE0F' 🫑 )
 
+# Lifetime of each spawned emoji (seconds). When it runs out the emoji moves to
+# another random cell and a new random emoji of that kind is picked. 0 = never.
+typeset -F GOOD_TIMEOUT=10
+typeset -F SHRINK_TIMEOUT=8
+typeset -F KILL_TIMEOUT=5
+
 # High score file (empty string disables saving)
 typeset HIGHSCORE_FILE=${XDG_DATA_HOME:-$HOME/.local/share}/zsh-snake/highscore
 
@@ -53,6 +59,7 @@ typeset SNAKE_HEAD="${ESC}[102m  ${ESC}[0m"
 die() { print -u2 -- "$SCRIPT: $*"; print -u2 -- "Try '$SCRIPT --help'."; exit 2 }
 
 usage() {
+  local gt=$(( GOOD_TIMEOUT )) st=$(( SHRINK_TIMEOUT )) kt=$(( KILL_TIMEOUT ))
   print -r -- "$SCRIPT $VERSION - Snake in pure zsh
 
 Usage: $SCRIPT [options]
@@ -72,6 +79,10 @@ Rules:
       --grow N            segments gained per good emoji       (default $GROW_BY)
       --shrink N          segments lost per shrink emoji       (default $SHRINK_BY)
       --points N          score per good emoji                 (default $POINTS)
+      --good-timeout S    seconds before a grow emoji moves    (default ${gt%.})
+      --shrink-timeout S  seconds before a shrink emoji moves  (default ${st%.})
+      --kill-timeout S    seconds before a kill emoji moves    (default ${kt%.})
+                          (a timeout of 0 means the emoji never moves)
 
 Emoji (comma separated lists; an empty list disables that kind):
       --good LIST         eat to grow
@@ -88,12 +99,20 @@ High score:
   -v, --version           show version
 
 Keys: arrows / wasd / hjkl move, p pause/resume, q quit.
+After a game over: Enter restarts, q quits.
 Options may also be written as --option=value."
 }
 
 # set_int VAR VALUE MIN MAX OPTION
 set_int() {
   [[ $2 == <-> ]] || die "$5 expects an integer, got '$2'"
+  (( $2 >= $3 && $2 <= $4 )) || die "$5 must be between $3 and $4, got $2"
+  typeset -g $1=$2
+}
+
+# set_float VAR VALUE MIN MAX OPTION
+set_float() {
+  [[ $2 == (<->|<->.<->|.<->) ]] || die "$5 expects a number, got '$2'"
   (( $2 >= $3 && $2 <= $4 )) || die "$5 must be between $3 and $4, got $2"
   typeset -g $1=$2
 }
@@ -124,11 +143,10 @@ parse_args() {
       --grow)          (( $# )) || die "$a needs a value"; set_int GROW_BY    $1 1  50  $a; shift ;;
       --shrink)        (( $# )) || die "$a needs a value"; set_int SHRINK_BY  $1 1  50  $a; shift ;;
       --points)        (( $# )) || die "$a needs a value"; set_int POINTS     $1 0  999 $a; shift ;;
-      -t|--tick)
-        (( $# )) || die "$a needs a value"
-        [[ $1 == (<->|<->.<->|.<->) ]] && (( $1 >= 0.01 && $1 <= 5 )) \
-          || die "$a expects seconds between 0.01 and 5, got '$1'"
-        TICK=$1; shift ;;
+      -t|--tick)       (( $# )) || die "$a needs a value"; set_float TICK $1 0.01 5 $a; shift ;;
+      --good-timeout)   (( $# )) || die "$a needs a value"; set_float GOOD_TIMEOUT   $1 0 3600 $a; shift ;;
+      --shrink-timeout) (( $# )) || die "$a needs a value"; set_float SHRINK_TIMEOUT $1 0 3600 $a; shift ;;
+      --kill-timeout)   (( $# )) || die "$a needs a value"; set_float KILL_TIMEOUT   $1 0 3600 $a; shift ;;
       -f|--fixed-speed)  FIXED_SPEED=1 ;;
       --accelerate|--no-fixed-speed) FIXED_SPEED=0 ;;
       -w|--wrap)         WRAP=1 ;;
@@ -208,8 +226,15 @@ fi
 ###############################################################################
 typeset -i score=0 lives=0 running=1 quit=0 gameover=0 won=0
 typeset -i dx=1 dy=0 ldx=1 ldy=0 pending_grow=0
-typeset -i good_x=0 good_y=0 bad_x=0 bad_y=0
-typeset good_e= bad_e= bad_kind= end_reason= buf=
+typeset end_reason= buf=
+
+# Three emoji are on the board at all times, one per kind:
+#   kind 1 = grow, kind 2 = shrink, kind 3 = kill
+typeset -ia fx fy                         # position (0 = not on board)
+typeset -a  fe fexp                        # emoji shown / EPOCHREALTIME it moves (0 = never)
+fx=( 0 0 0 ) fy=( 0 0 0 ) fe=( '' '' '' ) fexp=( 0 0 0 )
+typeset -ra kind_pool=( GOOD_EMOJI SHRINK_EMOJI KILL_EMOJI )
+typeset -ra kind_tmo=( GOOD_TIMEOUT SHRINK_TIMEOUT KILL_TIMEOUT )
 typeset -ia sx sy              # snake segments, tail = index 1, head = last
 typeset -A occ                 # occupied cells "x_y" -> 1  (O(1) collisions)
 typeset -F next_t remaining
@@ -253,8 +278,9 @@ draw_all() {
 
   for (( i = 1; i < $#sx; i++ )); do put_cell $sx[i] $sy[i] $SNAKE_BODY; done
   put_cell $sx[-1] $sy[-1] $SNAKE_HEAD
-  (( good_x )) && put_emoji $good_x $good_y $good_e
-  (( bad_x ))  && put_emoji $bad_x  $bad_y  $bad_e
+  for (( i = 1; i <= 3; i++ )); do
+    (( fx[i] )) && put_emoji $fx[i] $fy[i] $fe[i]
+  done
   msg $HELP
 }
 
@@ -277,7 +303,11 @@ remove_tail() {
   sx[1]=() sy[1]=()
 }
 
-is_food() { (( $1 == good_x && $2 == good_y || $1 == bad_x && $2 == bad_y )) }
+is_food() {
+  local -i k
+  for (( k = 1; k <= 3; k++ )); do (( fx[k] == $1 && fy[k] == $2 )) && return 0; done
+  return 1
+}
 
 # find_free: puts a random free cell "x y" in REPLY (fails if the board is full)
 find_free() {
@@ -296,33 +326,47 @@ find_free() {
   REPLY=${free[RANDOM % n + 1]}
 }
 
-spawn_good() {
-  good_x=0
-  find_free || return 0
-  good_x=${REPLY% *} good_y=${REPLY#* }
-  good_e=${GOOD_EMOJI[RANDOM % $#GOOD_EMOJI + 1]}
-  put_emoji $good_x $good_y $good_e
+# spawn_kind K: (re)place the emoji of kind K on a random free cell, picking a
+# fresh random emoji of that kind and (re)starting its timeout.
+spawn_kind() {
+  local -i k=$1
+  local nm=${kind_pool[k]} tn=${kind_tmo[k]} tv
+  local -a pool=( "${(@P)nm}" )
+  tv=${(P)tn}
+  fexp[k]=0
+  if (( $#pool )) && find_free; then      # old cell still counts as taken => "another" place
+    fx[k]=${REPLY% *} fy[k]=${REPLY#* }
+    fe[k]=${pool[RANDOM % $#pool + 1]}
+    (( tv > 0 )) && fexp[k]=$(( EPOCHREALTIME + tv ))
+    put_emoji $fx[k] $fy[k] $fe[k]
+  else
+    fx[k]=0 fy[k]=0 fe[k]=
+  fi
 }
 
-spawn_bad() {
-  local -a pool=( $SHRINK_EMOJI $KILL_EMOJI )
-  local -i i
-  bad_x=0
-  (( $#pool )) || return 0
-  find_free || return 0
-  bad_x=${REPLY% *} bad_y=${REPLY#* }
-  (( i = RANDOM % $#pool + 1 ))
-  bad_e=$pool[i]
-  if (( i <= $#SHRINK_EMOJI )); then bad_kind=shrink; else bad_kind=kill; fi
-  put_emoji $bad_x $bad_y $bad_e
+# expire_food: move every emoji whose timeout ran out
+expire_food() {
+  local -i k
+  for (( k = 1; k <= 3; k++ )); do
+    (( fx[k] && fexp[k] > 0 && EPOCHREALTIME >= fexp[k] )) || continue
+    put_cell $fx[k] $fy[k] $EMPTY_CELL
+    spawn_kind $k
+  done
 }
 
-new_round() {                      # fresh snake + one good and one poison emoji
+# shift_expiry SECONDS: give the emoji back time spent paused / waiting
+shift_expiry() {
+  local -i k
+  for (( k = 1; k <= 3; k++ )); do
+    (( fexp[k] > 0 )) && fexp[k]=$(( fexp[k] + $1 ))
+  done
+}
+
+new_round() {                      # fresh snake + one emoji of each kind
   reset_snake
-  good_x=0 bad_x=0
+  fx=( 0 0 0 ) fy=( 0 0 0 ) fe=( '' '' '' ) fexp=( 0 0 0 )
   draw_all
-  spawn_good
-  spawn_bad
+  spawn_kind 1; spawn_kind 2; spawn_kind 3
 }
 
 drain_input() { local junk; while read -t 0 -k 1 junk; do :; done }
@@ -337,9 +381,11 @@ lose_life() {                      # lose_life "reason"
   new_round
   msg "💥 $1  -  lives left: $lives, score halved"
   flush
+  local t0=$EPOCHREALTIME
   nap 1.5
   drain_input
   msg $HELP
+  shift_expiry $(( EPOCHREALTIME - t0 ))
   (( next_t = EPOCHREALTIME + TICK ))
 }
 
@@ -347,8 +393,10 @@ lose_life() {                      # lose_life "reason"
 # One game step
 ###############################################################################
 step() {
-  local -i nx ny g ate_good=0 ate_bad=0 n
-  local k kind
+  local -i nx ny g k ate=0 n
+  local rm
+
+  expire_food
 
   (( nx = sx[-1] + dx, ny = sy[-1] + dy ))
   if (( WRAP )); then
@@ -358,45 +406,42 @@ step() {
   fi
   ldx=dx ldy=dy
 
-  (( nx == good_x && ny == good_y )) && ate_good=1
-  (( nx == bad_x  && ny == bad_y  )) && ate_bad=1
-  (( g = pending_grow + ate_good * GROW_BY ))
+  for (( k = 1; k <= 3; k++ )); do
+    (( nx == fx[k] && ny == fy[k] )) && { ate=k; break }
+  done
+  (( g = pending_grow + (ate == 1) * GROW_BY ))
 
-  k=${nx}_${ny}
-  if (( ${+occ[$k]} )); then
+  rm=${nx}_${ny}
+  if (( ${+occ[$rm]} )); then
     # stepping onto the tail cell is fine, it moves away (unless we are growing)
     if (( g > 0 || nx != sx[1] || ny != sy[1] )); then
       lose_life "You bit yourself"; return
     fi
   fi
-  if (( ate_bad )) && [[ $bad_kind == kill ]]; then
-    lose_life "Poisoned by $bad_e"; return
+  if (( ate == 3 )); then
+    lose_life "Poisoned by ${fe[3]}"; return
   fi
 
   # --- move: old head becomes body, tail moves (or stays while growing)
   put_cell $sx[-1] $sy[-1] $SNAKE_BODY
-  (( pending_grow += ate_good * GROW_BY ))
+  (( pending_grow += (ate == 1) * GROW_BY ))
   if (( pending_grow > 0 )); then (( pending_grow-- )); else remove_tail; fi
   sx+=$nx sy+=$ny
-  occ[$k]=1
+  occ[$rm]=1
   put_cell $nx $ny $SNAKE_HEAD
 
-  if (( ate_good )); then
-    (( score += POINTS, score > hi )) && hi=score
-    spawn_good
-    draw_header
-  fi
-
-  if (( ate_bad )); then                       # only "shrink" poison gets here
-    kind=$bad_kind
-    spawn_bad
-    if (( $#sx <= MIN_LENGTH )); then
-      lose_life "No room left to shrink"; return
-    fi
-    (( n = SHRINK_BY < $#sx - MIN_LENGTH ? SHRINK_BY : $#sx - MIN_LENGTH ))
-    repeat $n remove_tail
-    draw_header
-  fi
+  case $ate in
+    1) (( score += POINTS, score > hi )) && hi=score
+       spawn_kind 1
+       draw_header ;;
+    2) spawn_kind 2
+       if (( $#sx <= MIN_LENGTH )); then
+         lose_life "No room left to shrink"; return
+       fi
+       (( n = SHRINK_BY < $#sx - MIN_LENGTH ? SHRINK_BY : $#sx - MIN_LENGTH ))
+       repeat $n remove_tail
+       draw_header ;;
+  esac
 
   if (( $#sx >= WIDTH * HEIGHT )); then won=1 running=0; fi
 }
@@ -405,7 +450,7 @@ step() {
 # Input
 ###############################################################################
 pause_game() {
-  local k
+  local k t0=$EPOCHREALTIME
   msg "⏸  PAUSED - p resumes, q quits"
   flush
   while read -k 1 k; do
@@ -414,6 +459,7 @@ pause_game() {
   done
   msg $HELP
   flush
+  shift_expiry $(( EPOCHREALTIME - t0 ))
   (( next_t = EPOCHREALTIME + TICK ))
 }
 
@@ -462,45 +508,71 @@ trap 'exit 143' TERM HUP
 ###############################################################################
 # Main
 ###############################################################################
+play() {                           # one game, until game over / win / quit
+  score=0 lives=$LIVES won=0 gameover=0 running=1 end_reason=
+  hi_start=$hi
+  new_round
+  if (( first_game )); then
+    local t0=$EPOCHREALTIME
+    first_game=0
+    msg "Press any key to start (q quits)"
+    flush
+    read -k 1 key
+    [[ $key == [qQ] ]] && { quit=1; return }
+    msg $HELP
+    flush
+    shift_expiry $(( EPOCHREALTIME - t0 ))
+  fi
+
+  (( next_t = EPOCHREALTIME + TICK ))
+  while (( running && ! quit )); do
+    if (( FIXED_SPEED )); then
+      # constant pace: collect keys until the tick deadline, then move
+      while (( (remaining = next_t - EPOCHREALTIME) > 0.002 && ! quit )); do
+        read -t $remaining -k 1 key && handle_key $key
+      done
+      (( next_t += TICK ))
+    else
+      # default: a key press ends the wait early, so mashing keys speeds you up
+      read -t $TICK -k 1 key && handle_key $key
+    fi
+    (( quit )) && return
+    step
+    flush
+    (( EPOCHREALTIME > next_t )) && (( next_t = EPOCHREALTIME ))   # no catch-up bursts
+  done
+}
+
+game_over_prompt() {               # Enter = play again, q = quit
+  local k text
+  save_highscore
+  if (( won )); then text="🏆 You filled the whole board!"; else text="💀 Game over: $end_reason."; fi
+  (( score > hi_start )) && text+=" 🎉 New high score!"
+  draw_header
+  msg "${ESC}[1m${text}${ESC}[0m Score $score, best $hi.  ${ESC}[1mEnter${ESC}[0m = play again, ${ESC}[1mq${ESC}[0m = quit"
+  flush
+  nap 0.6; drain_input                       # ignore keys still being mashed
+  while read -k 1 k; do
+    case $k in
+      $'\n'|$'\r') return ;;
+      [qQ]) quit=1; return ;;
+    esac
+  done
+  quit=1                                     # stdin closed
+}
+
 load_highscore
-hi_start=$hi
+typeset -i first_game=1
 lives=$LIVES
 setup_tty
-new_round
-msg "Press any key to start (q quits)"
-flush
-read -k 1 key
-[[ $key == [qQ] ]] && quit=1
-msg $HELP
-flush
-
-(( next_t = EPOCHREALTIME + TICK ))
-while (( running && ! quit )); do
-  if (( FIXED_SPEED )); then
-    # constant pace: collect keys until the tick deadline, then move
-    while (( (remaining = next_t - EPOCHREALTIME) > 0.002 && ! quit )); do
-      read -t $remaining -k 1 key && handle_key $key
-    done
-    (( next_t += TICK ))
-  else
-    # default: a key press ends the wait early, so mashing keys speeds you up
-    read -t $TICK -k 1 key && handle_key $key
-  fi
+while true; do
+  play
   (( quit )) && break
-  step
-  flush
-  (( EPOCHREALTIME > next_t )) && (( next_t = EPOCHREALTIME ))   # no catch-up bursts
+  game_over_prompt
+  (( quit )) && break
 done
 
 restore_tty
 save_highscore
-if (( won )); then
-  print "🏆 You filled the whole board!"
-elif (( gameover )); then
-  print "Game over: $end_reason."
-else
-  print "Bye!"
-fi
-print "Score: $score   High score: $hi"
-(( hi > hi_start )) && print "🎉 New high score!"
+print "Bye!  Last score: $score   High score: $hi"
 exit 0
